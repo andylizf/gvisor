@@ -2183,6 +2183,78 @@ TEST_F(JobControlTest, ControllingProcessPersistsAfterChildExists) {
   EXPECT_THAT(sigaction(SIGHUP, &old_sa, nullptr), SyscallSucceeds());
 }
 
+// Writes "a\n", "b" and ^C to master_ in canonical mode, so that ^C arrives
+// while a complete line is still unread, and waits for the SIGINT. The caller
+// must be the controlling process of replica_.
+void WriteLineThenInterrupt(const FileDescriptor& master) {
+  received2 = 0;
+  struct sigaction sa = {};
+  sa.sa_handler = sig_handler2;
+  sigemptyset(&sa.sa_mask);
+  ASSERT_THAT(sigaction(SIGINT, &sa, nullptr), SyscallSucceeds());
+
+  ASSERT_THAT(WriteFd(master.get(), "a\n", 2), SyscallSucceedsWithValue(2));
+  ASSERT_THAT(WriteFd(master.get(), "b", 1), SyscallSucceedsWithValue(1));
+  constexpr char kInput = ControlCharacter('C');
+  ASSERT_THAT(WriteFd(master.get(), &kInput, 1), SyscallSucceedsWithValue(1));
+
+  absl::Time end = absl::Now() + kTimeout;
+  while (received2 != SIGINT) {
+    absl::SleepFor(absl::Milliseconds(10));
+    if (end < absl::Now()) {
+      FAIL() << "Timed out waiting for SIGINT signal.";
+    }
+  }
+}
+
+// Releases the controlling terminal while ignoring the SIGHUP that sends.
+void ReleaseControllingTTY(const FileDescriptor& replica) {
+  struct sigaction sighup_sa = {};
+  sighup_sa.sa_handler = SIG_IGN;
+  sigemptyset(&sighup_sa.sa_mask);
+  struct sigaction old_sa;
+  EXPECT_THAT(sigaction(SIGHUP, &sighup_sa, &old_sa), SyscallSucceeds());
+  EXPECT_THAT(ioctl(replica.get(), TIOCNOTTY), SyscallSucceeds());
+  EXPECT_THAT(sigaction(SIGHUP, &old_sa, nullptr), SyscallSucceeds());
+}
+
+// ^C generates SIGINT even when an unread line is queued, and flushes the
+// queued input (Linux n_tty_receive_signal_char() and isig()).
+TEST_F(JobControlTest, InterruptWithUnreadLineFlushesInput) {
+  ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+
+  WriteLineThenInterrupt(master_);
+
+  // "a\n" and "b" were discarded: the next line is the first one readable.
+  ASSERT_THAT(WriteFd(master_.get(), "c\n", 2), SyscallSucceedsWithValue(2));
+  char buf[2] = {};
+  ExpectReadable(replica_, sizeof(buf), buf);
+  EXPECT_EQ(std::string(buf, sizeof(buf)), "c\n");
+  ExpectFinished(replica_);
+
+  ReleaseControllingTTY(replica_);
+}
+
+// With NOFLSH, ^C still generates SIGINT behind an unread line, and the queued
+// input is kept.
+TEST_F(JobControlTest, InterruptWithUnreadLineNoFlush) {
+  ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  struct kernel_termios t;
+  ASSERT_THAT(ioctl(replica_.get(), TCGETS, &t), SyscallSucceeds());
+  t.c_lflag |= NOFLSH;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+
+  WriteLineThenInterrupt(master_);
+
+  char buf[2] = {};
+  ExpectReadable(replica_, sizeof(buf), buf);
+  EXPECT_EQ(std::string(buf, sizeof(buf)), "a\n");
+  // "b" is still an unterminated line.
+  ExpectFinished(replica_);
+
+  ReleaseControllingTTY(replica_);
+}
+
 TEST_F(JobControlTest, GetForegroundProcessGroup) {
   auto res = RunInChild([=]() {
     pid_t pid, foreground_pgid;

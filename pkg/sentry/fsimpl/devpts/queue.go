@@ -256,10 +256,25 @@ func (q *queue) writeBytes(b []byte, l *lineDiscipline) bool {
 // +checklocksread:l.termiosMu
 // +checklocks:q.mu
 func (q *queue) pushWaitBufLocked(l *lineDiscipline) (int, bool) {
-	if q.waitBufLen == 0 {
-		return 0, false
+	var total int
+	var notifyEcho bool
+	for q.waitBufLen > 0 {
+		n, echo := q.pushWaitBufOnceLocked(l)
+		total += n
+		notifyEcho = notifyEcho || echo
+		// Input stuck behind an unread canonical line may still hold
+		// signal characters, which Linux acts on as they arrive. If one
+		// flushed the read buffer, push again.
+		if q != &l.inQueue || !l.signalWaitBufLocked(q) {
+			break
+		}
 	}
+	return total, notifyEcho
+}
 
+// +checklocksread:l.termiosMu
+// +checklocks:q.mu
+func (q *queue) pushWaitBufOnceLocked(l *lineDiscipline) (int, bool) {
 	// Move data from the wait to the read buffer.
 	var total int
 	var i int
