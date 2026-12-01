@@ -1439,6 +1439,76 @@ TEST_F(PtyTest, CanonBigWrite) {
   ExpectFinished(replica_);
 }
 
+// Input is processed once, when it is received: ^C received while ISIG is off
+// stays a literal character after ISIG is turned on, even behind an unread
+// line.
+TEST_F(PtyTest, CanonSignalCharReceivedWithoutISIGStaysLiteral) {
+  struct kernel_termios t = {};
+  ASSERT_THAT(ioctl(replica_.get(), TCGETS, &t), SyscallSucceeds());
+  t.c_lflag &= ~ISIG;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+
+  ASSERT_THAT(WriteFd(master_.get(), "a\n", 2), SyscallSucceedsWithValue(2));
+  constexpr char kIntr = ControlCharacter('C');
+  ASSERT_THAT(WriteFd(master_.get(), &kIntr, 1), SyscallSucceedsWithValue(1));
+  // The echo of "a\n" and ^C shows that both have been received.
+  ASSERT_NO_ERRNO(WaitUntilReceived(master_.get(), 4));
+
+  t.c_lflag |= ISIG;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+  ASSERT_THAT(WriteFd(master_.get(), "c\n", 2), SyscallSucceedsWithValue(2));
+
+  char buf[3] = {};
+  ExpectReadable(replica_, 2, buf);
+  EXPECT_EQ(std::string(buf, 2), "a\n");
+  ExpectReadable(replica_, 3, buf);
+  EXPECT_EQ(std::string(buf, 3),
+            "\x03"
+            "c\n");
+  ExpectFinished(replica_);
+}
+
+// A disabled control character is NUL, and NUL input is never a control
+// character.
+TEST_F(PtyTest, CanonNulWithVINTRDisabledIsLiteral) {
+  struct kernel_termios t = {};
+  ASSERT_THAT(ioctl(replica_.get(), TCGETS, &t), SyscallSucceeds());
+  t.c_cc[VINTR] = _POSIX_VDISABLE;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+
+  constexpr char kInput[] = "abc\0d\n";
+  constexpr int kLen = sizeof(kInput) - 1;
+  ASSERT_THAT(WriteFd(master_.get(), kInput, kLen),
+              SyscallSucceedsWithValue(kLen));
+
+  char buf[kLen] = {};
+  ExpectReadable(replica_, kLen, buf);
+  EXPECT_EQ(std::string(buf, kLen), std::string(kInput, kLen));
+  ExpectFinished(replica_);
+}
+
+// VLNEXT quotes the next character even when it arrives in a later write
+// behind an unread line, so ^C after ^V is input rather than a signal.
+TEST_F(PtyTest, CanonLiteralNextQuotesSignalCharBehindUnreadLine) {
+  ASSERT_THAT(WriteFd(master_.get(), "first\n", 6),
+              SyscallSucceedsWithValue(6));
+  ASSERT_THAT(WriteFd(master_.get(), "abc", 3), SyscallSucceedsWithValue(3));
+  constexpr char kLnext = ControlCharacter('V');
+  ASSERT_THAT(WriteFd(master_.get(), &kLnext, 1), SyscallSucceedsWithValue(1));
+  constexpr char kIntr = ControlCharacter('C');
+  ASSERT_THAT(WriteFd(master_.get(), &kIntr, 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(WriteFd(master_.get(), "d\n", 2), SyscallSucceedsWithValue(2));
+
+  char buf[6] = {};
+  ExpectReadable(replica_, 6, buf);
+  EXPECT_EQ(std::string(buf, 6), "first\n");
+  ExpectReadable(replica_, 6, buf);
+  EXPECT_EQ(std::string(buf, 6),
+            "abc\x03"
+            "d\n");
+  ExpectFinished(replica_);
+}
+
 // Tests that data written in canonical mode can be read immediately once
 // switched to noncanonical mode.
 TEST_F(PtyTest, SwitchCanonToNoncanon) {
@@ -2183,21 +2253,17 @@ TEST_F(JobControlTest, ControllingProcessPersistsAfterChildExists) {
   EXPECT_THAT(sigaction(SIGHUP, &old_sa, nullptr), SyscallSucceeds());
 }
 
-// Writes "a\n", "b" and ^C to master_ in canonical mode, so that ^C arrives
-// while a complete line is still unread, and waits for the SIGINT. The caller
-// must be the controlling process of replica_.
-void WriteLineThenInterrupt(const FileDescriptor& master) {
+// Installs sig_handler2 for SIGINT and clears received2.
+void CatchSIGINT() {
   received2 = 0;
   struct sigaction sa = {};
   sa.sa_handler = sig_handler2;
   sigemptyset(&sa.sa_mask);
   ASSERT_THAT(sigaction(SIGINT, &sa, nullptr), SyscallSucceeds());
+}
 
-  ASSERT_THAT(WriteFd(master.get(), "a\n", 2), SyscallSucceedsWithValue(2));
-  ASSERT_THAT(WriteFd(master.get(), "b", 1), SyscallSucceedsWithValue(1));
-  constexpr char kInput = ControlCharacter('C');
-  ASSERT_THAT(WriteFd(master.get(), &kInput, 1), SyscallSucceedsWithValue(1));
-
+// Waits for sig_handler2 to record SIGINT.
+void WaitForSIGINT() {
   absl::Time end = absl::Now() + kTimeout;
   while (received2 != SIGINT) {
     absl::SleepFor(absl::Milliseconds(10));
@@ -2207,7 +2273,23 @@ void WriteLineThenInterrupt(const FileDescriptor& master) {
   }
 }
 
-// Releases the controlling terminal while ignoring the SIGHUP that sends.
+// Writes "a\n", "b" and ^C to master_ in canonical mode, so that ^C arrives
+// while a complete line is still unread, and waits for the SIGINT. The caller
+// must be the controlling process of replica_.
+void WriteLineThenInterrupt(const FileDescriptor& master) {
+  CatchSIGINT();
+
+  ASSERT_THAT(WriteFd(master.get(), "a\n", 2), SyscallSucceedsWithValue(2));
+  ASSERT_THAT(WriteFd(master.get(), "b", 1), SyscallSucceedsWithValue(1));
+  constexpr char kInput = ControlCharacter('C');
+  ASSERT_THAT(WriteFd(master.get(), &kInput, 1), SyscallSucceedsWithValue(1));
+
+  WaitForSIGINT();
+}
+
+// Releases the controlling terminal while ignoring the SIGHUP that sends. Tests
+// run it from a Cleanup, so that a failed assertion does not leave the
+// terminal held and the SIGHUP of a later close kill the test binary.
 void ReleaseControllingTTY(const FileDescriptor& replica) {
   struct sigaction sighup_sa = {};
   sighup_sa.sa_handler = SIG_IGN;
@@ -2222,6 +2304,7 @@ void ReleaseControllingTTY(const FileDescriptor& replica) {
 // queued input (Linux n_tty_receive_signal_char() and isig()).
 TEST_F(JobControlTest, InterruptWithUnreadLineFlushesInput) {
   ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  Cleanup release_tty([&] { ReleaseControllingTTY(replica_); });
 
   WriteLineThenInterrupt(master_);
 
@@ -2231,14 +2314,13 @@ TEST_F(JobControlTest, InterruptWithUnreadLineFlushesInput) {
   ExpectReadable(replica_, sizeof(buf), buf);
   EXPECT_EQ(std::string(buf, sizeof(buf)), "c\n");
   ExpectFinished(replica_);
-
-  ReleaseControllingTTY(replica_);
 }
 
 // With NOFLSH, ^C still generates SIGINT behind an unread line, and the queued
 // input is kept.
 TEST_F(JobControlTest, InterruptWithUnreadLineNoFlush) {
   ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  Cleanup release_tty([&] { ReleaseControllingTTY(replica_); });
   struct kernel_termios t;
   ASSERT_THAT(ioctl(replica_.get(), TCGETS, &t), SyscallSucceeds());
   t.c_lflag |= NOFLSH;
@@ -2249,10 +2331,149 @@ TEST_F(JobControlTest, InterruptWithUnreadLineNoFlush) {
   char buf[2] = {};
   ExpectReadable(replica_, sizeof(buf), buf);
   EXPECT_EQ(std::string(buf, sizeof(buf)), "a\n");
-  // "b" is still an unterminated line.
+  // "b" is still an unterminated line, and ^C is not part of it.
   ExpectFinished(replica_);
+  ASSERT_THAT(WriteFd(master_.get(), "\n", 1), SyscallSucceedsWithValue(1));
+  ExpectReadable(replica_, sizeof(buf), buf);
+  EXPECT_EQ(std::string(buf, sizeof(buf)), "b\n");
+  ExpectFinished(replica_);
+}
 
-  ReleaseControllingTTY(replica_);
+// Input that does not fit in the 4095 bytes Linux receives at a time while a
+// complete line is unread is not processed until a read makes room
+// (n_tty_receive_buf_common()), so ^C behind a 4095-byte line keeps it.
+TEST_F(JobControlTest, InterruptBehindFullLineWaitsForRead) {
+  ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  Cleanup release_tty([&] { ReleaseControllingTTY(replica_); });
+  CatchSIGINT();
+
+  constexpr int kLineLen = kMaxLineSize - 1;
+  std::string line(kLineLen - 1, 'x');
+  line += '\n';
+  ASSERT_THAT(WriteFd(master_.get(), line.data(), kLineLen),
+              SyscallSucceedsWithValue(kLineLen));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), kLineLen));
+
+  constexpr char kIntr = ControlCharacter('C');
+  ASSERT_THAT(WriteFd(master_.get(), &kIntr, 1), SyscallSucceedsWithValue(1));
+  absl::SleepFor(absl::Milliseconds(500));
+  EXPECT_EQ(received2, 0);
+  int n = 0;
+  ASSERT_THAT(ioctl(replica_.get(), FIONREAD, &n), SyscallSucceeds());
+  EXPECT_EQ(n, kLineLen);
+
+  // Reading the line makes room, and the ^C is received.
+  std::string buf(kLineLen, '\0');
+  ExpectReadable(replica_, kLineLen, buf.data());
+  EXPECT_EQ(buf, line);
+  WaitForSIGINT();
+  ExpectFinished(replica_);
+}
+
+// One byte shorter, the line leaves room for ^C, which flushes it.
+TEST_F(JobControlTest, InterruptBehindLineWithRoomFlushesIt) {
+  ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  Cleanup release_tty([&] { ReleaseControllingTTY(replica_); });
+  CatchSIGINT();
+
+  constexpr int kLineLen = kMaxLineSize - 2;
+  std::string line(kLineLen - 1, 'x');
+  line += '\n';
+  ASSERT_THAT(WriteFd(master_.get(), line.data(), kLineLen),
+              SyscallSucceedsWithValue(kLineLen));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), kLineLen));
+
+  constexpr char kIntr = ControlCharacter('C');
+  ASSERT_THAT(WriteFd(master_.get(), &kIntr, 1), SyscallSucceedsWithValue(1));
+  WaitForSIGINT();
+  int n = -1;
+  ASSERT_THAT(ioctl(replica_.get(), FIONREAD, &n), SyscallSucceeds());
+  EXPECT_EQ(n, 0);
+  ExpectFinished(replica_);
+}
+
+// With NOFLSH, each of many signal characters behind an unread line is
+// consumed and the bytes around them are kept.
+TEST_F(JobControlTest, ManyInterruptsWithUnreadLineNoFlush) {
+  ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  Cleanup release_tty([&] { ReleaseControllingTTY(replica_); });
+  struct kernel_termios t;
+  ASSERT_THAT(ioctl(replica_.get(), TCGETS, &t), SyscallSucceeds());
+  t.c_lflag |= NOFLSH;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+  CatchSIGINT();
+
+  ASSERT_THAT(WriteFd(master_.get(), "a\n", 2), SyscallSucceedsWithValue(2));
+  constexpr int kCount = 64;
+  const char kChunk[] = {'x', ControlCharacter('C')};
+  for (int i = 0; i < kCount; i++) {
+    ASSERT_THAT(WriteFd(master_.get(), kChunk, sizeof(kChunk)),
+                SyscallSucceedsWithValue(sizeof(kChunk)));
+  }
+  ASSERT_THAT(WriteFd(master_.get(), "\n", 1), SyscallSucceedsWithValue(1));
+  WaitForSIGINT();
+
+  char buf[kCount + 1] = {};
+  ExpectReadable(replica_, 2, buf);
+  EXPECT_EQ(std::string(buf, 2), "a\n");
+  ExpectReadable(replica_, kCount + 1, buf);
+  EXPECT_EQ(std::string(buf, kCount + 1), std::string(kCount, 'x') + "\n");
+  ExpectFinished(replica_);
+}
+
+// A signal character that flushes the input reports TIOCPKT_FLUSHREAD to a
+// packet-mode master, as n_tty_packet_mode_flush() does.
+TEST_F(JobControlTest, InterruptFlushReportsPacketModeFlushRead) {
+  ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  Cleanup release_tty([&] { ReleaseControllingTTY(replica_); });
+  struct kernel_termios t;
+  ASSERT_THAT(ioctl(replica_.get(), TCGETS, &t), SyscallSucceeds());
+  t.c_lflag &= ~ECHO;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+  int mode = 1;
+  ASSERT_THAT(ioctl(master_.get(), TIOCPKT, &mode), SyscallSucceeds());
+  CatchSIGINT();
+
+  ASSERT_THAT(WriteFd(master_.get(), "a\n", 2), SyscallSucceedsWithValue(2));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 2));
+  constexpr char kIntr = ControlCharacter('C');
+  ASSERT_THAT(WriteFd(master_.get(), &kIntr, 1), SyscallSucceedsWithValue(1));
+  WaitForSIGINT();
+
+  struct pollfd pfd = {master_.get(), POLLPRI, 0};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, absl::ToInt64Milliseconds(kTimeout)),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents & POLLPRI, POLLPRI);
+  char status = 0;
+  ASSERT_THAT(ReadFd(master_.get(), &status, 1), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(status & TIOCPKT_FLUSHREAD, TIOCPKT_FLUSHREAD);
+  ExpectFinished(replica_);
+}
+
+// With NOFLSH, the signal character discards nothing and reports no flush.
+TEST_F(JobControlTest, InterruptNoFlushReportsNoPacketModeStatus) {
+  ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  Cleanup release_tty([&] { ReleaseControllingTTY(replica_); });
+  struct kernel_termios t;
+  ASSERT_THAT(ioctl(replica_.get(), TCGETS, &t), SyscallSucceeds());
+  t.c_lflag &= ~ECHO;
+  t.c_lflag |= NOFLSH;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+  int mode = 1;
+  ASSERT_THAT(ioctl(master_.get(), TIOCPKT, &mode), SyscallSucceeds());
+  CatchSIGINT();
+
+  ASSERT_THAT(WriteFd(master_.get(), "a\n", 2), SyscallSucceedsWithValue(2));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 2));
+  constexpr char kIntr = ControlCharacter('C');
+  ASSERT_THAT(WriteFd(master_.get(), &kIntr, 1), SyscallSucceedsWithValue(1));
+  WaitForSIGINT();
+
+  struct pollfd pfd = {master_.get(), POLLPRI, 0};
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 500), SyscallSucceedsWithValue(0));
+  char buf[2] = {};
+  ExpectReadable(replica_, sizeof(buf), buf);
+  EXPECT_EQ(std::string(buf, sizeof(buf)), "a\n");
 }
 
 TEST_F(JobControlTest, GetForegroundProcessGroup) {

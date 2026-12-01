@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -144,6 +145,11 @@ type lineDiscipline struct {
 	//
 	// +checklocks:termiosMu
 	packetStatus uint8
+
+	// inputFlushed is set when a signal character discards the input queue,
+	// so that TIOCPKT_FLUSHREAD is reported to the master once termiosMu
+	// can be taken for writing.
+	inputFlushed atomicbitops.Bool
 }
 
 func newLineDiscipline(termios linux.KernelTermios, terminal *Terminal) *lineDiscipline {
@@ -206,21 +212,12 @@ func (l *lineDiscipline) setTermios2(task *kernel.Task, args arch.SyscallArgumen
 	l.termiosMu.Lock()
 	oldCanonEnabled := l.termios.LEnabled(linux.ICANON)
 	l.termios = t
-
-	// If canonical mode is turned off, move bytes from inQueue's wait
-	// buffer to its read buffer. Anything already in the read buffer is
-	// now readable.
-	if oldCanonEnabled && !l.termios.LEnabled(linux.ICANON) {
-		l.inQueue.mu.Lock()
-		l.inQueue.pushWaitBufLocked(l)
-		l.inQueue.readable = len(l.inQueue.readBuf) > 0
-		l.inQueue.mu.Unlock()
-		l.termiosMu.Unlock()
+	notify := l.canonChangedLocked(oldCanonEnabled)
+	l.termiosMu.Unlock()
+	l.notifyInputFlushed()
+	if notify {
 		l.replicaWaiter.Notify(waiter.ReadableEvents)
-	} else {
-		l.termiosMu.Unlock()
 	}
-
 	return 0, nil
 }
 
@@ -246,22 +243,47 @@ func (l *lineDiscipline) setTermios(task *kernel.Task, args arch.SyscallArgument
 	l.termiosMu.Lock()
 	oldCanonEnabled := l.termios.LEnabled(linux.ICANON)
 	l.termios.FromTermios(t)
-
-	// If canonical mode is turned off, move bytes from inQueue's wait
-	// buffer to its read buffer. Anything already in the read buffer is
-	// now readable.
-	if oldCanonEnabled && !l.termios.LEnabled(linux.ICANON) {
-		l.inQueue.mu.Lock()
-		l.inQueue.pushWaitBufLocked(l)
-		l.inQueue.readable = len(l.inQueue.readBuf) > 0
-		l.inQueue.mu.Unlock()
-		l.termiosMu.Unlock()
+	notify := l.canonChangedLocked(oldCanonEnabled)
+	l.termiosMu.Unlock()
+	l.notifyInputFlushed()
+	if notify {
 		l.replicaWaiter.Notify(waiter.ReadableEvents)
-	} else {
-		l.termiosMu.Unlock()
 	}
-
 	return 0, nil
+}
+
+// canonChangedLocked updates the input queue after a termios change, if it
+// turned canonical mode on or off, as n_tty.c:n_tty_set_termios() does. It
+// returns whether the replica should be notified that it may read.
+//
+// +checklocks:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.outQueue.mu
+func (l *lineDiscipline) canonChangedLocked(oldCanonEnabled bool) bool {
+	canon := l.termios.LEnabled(linux.ICANON)
+	if canon == oldCanonEnabled {
+		return false
+	}
+	q := &l.inQueue
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.lineLens = nil
+	q.canonLen = 0
+	q.lnext = false
+	if canon {
+		// Input received in noncanonical mode becomes one complete line.
+		if len(q.readBuf) > 0 {
+			q.lineLens = append(q.lineLens, len(q.readBuf))
+			q.canonLen = len(q.readBuf)
+		}
+		q.readable = len(q.readBuf) > 0
+		return false
+	}
+	// Canonical mode is off: move bytes from the wait buffer to the read
+	// buffer. Anything in the read buffer is now readable.
+	q.pushWaitBufLocked(l)
+	q.readable = len(q.readBuf) > 0
+	return true
 }
 
 // +checklocksexclude:l.sizeMu
@@ -329,6 +351,7 @@ func (l *lineDiscipline) inputQueueRead(ctx context.Context, dst usermem.IOSeque
 	n, pushed, notifyEcho, err := l.inQueue.read(ctx, dst, l, false /* packet */)
 	isCanon := l.termios.LEnabled(linux.ICANON)
 	l.termiosMu.RUnlock()
+	l.notifyInputFlushed()
 	if err != nil {
 		return 0, err
 	}
@@ -367,6 +390,7 @@ func (l *lineDiscipline) inputQueueWrite(ctx context.Context, src usermem.IOSequ
 	l.termiosMu.RLock()
 	n, notifyEcho, err := l.inQueue.write(ctx, src, l)
 	l.termiosMu.RUnlock()
+	l.notifyInputFlushed()
 	if err != nil {
 		return 0, err
 	}
@@ -585,6 +609,10 @@ type inputQueueTransformer struct{}
 // drivers/tty/n_tty.c:n_tty_receive_char_special for an analogous kernel
 // function.
 //
+// Each character is processed once, when it moves to the read buffer, under
+// the termios in effect then. In canonical mode, the read buffer may hold
+// several complete lines (q.lineLens) followed by the line being edited.
+//
 // It returns an extra boolean indicating whether to notify master readers of
 // possible echo output.
 //
@@ -594,26 +622,48 @@ type inputQueueTransformer struct{}
 // +checklocks:q.mu
 // +checklocksexclude:l.outQueue.mu
 func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte) (int, bool) {
-	// If there's a line waiting to be read in canonical mode, don't write
-	// anything else to the read buffer. Signal characters held back by this
-	// are handled by queue.pushWaitBufLocked.
-	if l.termios.LEnabled(linux.ICANON) && q.readable {
-		return 0, false
-	}
-
+	canon := l.termios.LEnabled(linux.ICANON)
 	maxBytes := nonCanonMaxBytes
-	if l.termios.LEnabled(linux.ICANON) {
+	if canon {
 		maxBytes = canonMaxBytes
 	}
 
 	var ret int
 	var notifyEcho bool
 	for len(buf) > 0 && len(q.readBuf) < canonMaxBytes {
+		// Once the read buffer is full, leave the rest unprocessed unless a
+		// canonical line is being edited and no complete line is pending.
+		// This is the receive window of n_tty.c:n_tty_receive_buf_common().
+		if len(q.readBuf) >= nonCanonMaxBytes && (!canon || len(q.lineLens) > 0) {
+			break
+		}
+
 		size := l.peek(buf)
 		cBytes := append([]byte{}, buf[:size]...)
-		// We're guaranteed that cBytes has at least one element.
-		switch cBytes[0] {
-		case '\r':
+		c := cBytes[0]
+
+		// A disabled control character is NUL, which never acts as one:
+		// n_tty.c:n_tty_set_termios() clears it from char_map. After
+		// VLNEXT, the next character is taken literally, as
+		// n_tty.c:n_tty_receive_char_lnext() does.
+		quoted := q.lnext
+		literal := c == 0 || quoted
+		q.lnext = false
+
+		if !literal {
+			if sig, ok := l.signalForChar(c); ok {
+				l.receiveSignalChar(q, sig)
+				// In Linux, signal characters are consumed and not passed to
+				// the reading process. See n_tty.c:n_tty_receive_signal_char().
+				buf = buf[size:]
+				ret += size
+				continue
+			}
+		}
+
+		switch {
+		case literal:
+		case c == '\r':
 			if l.termios.IEnabled(linux.IGNCR) {
 				buf = buf[size:]
 				ret += size
@@ -622,59 +672,48 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 			if l.termios.IEnabled(linux.ICRNL) {
 				cBytes[0] = '\n'
 			}
-		case '\n':
+		case c == '\n':
 			if l.termios.IEnabled(linux.INLCR) {
 				cBytes[0] = '\r'
-			}
-		case l.termios.ControlCharacters[linux.VINTR]: // ctrl-c
-			if l.termios.LEnabled(linux.ISIG) {
-				l.receiveSignalChar(q, linux.SIGINT)
-				// In Linux, signal characters are consumed and not passed to
-				// the reading process. See n_tty.c:n_tty_receive_signal_char().
-				buf = buf[size:]
-				ret += size
-				continue
-			}
-		case l.termios.ControlCharacters[linux.VSUSP]: // ctrl-z
-			if l.termios.LEnabled(linux.ISIG) {
-				l.receiveSignalChar(q, linux.SIGTSTP)
-				buf = buf[size:]
-				ret += size
-				continue
-			}
-		case l.termios.ControlCharacters[linux.VQUIT]: // ctrl-\
-			if l.termios.LEnabled(linux.ISIG) {
-				l.receiveSignalChar(q, linux.SIGQUIT)
-				buf = buf[size:]
-				ret += size
-				continue
 			}
 
 		// In canonical mode, some characters need to be handled specially; for example, backspace.
 		// This roughly aligns with n_tty.c:n_tty_receive_char_canon and n_tty.c:eraser
 		// cBytes[0] == ControlCharacters[linux.VKILL] is also handled by n_tty.c:eraser, but this isn't implemented
-		case l.termios.ControlCharacters[linux.VWERASE]:
+		case c == l.termios.ControlCharacters[linux.VLNEXT]:
+			if !canon || !l.termios.LEnabled(linux.IEXTEN) {
+				break
+			}
+			q.lnext = true
+			if l.termios.LEnabled(linux.ECHO) && l.termios.LEnabled(linux.ECHOCTL) {
+				l.outQueue.writeBytes([]byte{'^', '\b'}, l)
+				notifyEcho = true
+			}
+			buf = buf[size:]
+			ret += size
+			continue
+		case c == l.termios.ControlCharacters[linux.VWERASE]:
 			if !l.termios.LEnabled(linux.IEXTEN) {
 				break
 			}
 			fallthrough
-		case l.termios.ControlCharacters[linux.VERASE]:
-			if !l.termios.LEnabled(linux.ICANON) {
+		case c == l.termios.ControlCharacters[linux.VERASE]:
+			if !canon {
 				break
 			}
 
-			c := cBytes[0]
 			killType := linux.VERASE
 			if c == l.termios.ControlCharacters[linux.VWERASE] {
 				killType = linux.VWERASE
 			}
 			seenAlphanumeric := false
-			for len(q.readBuf) > 0 {
+			// Only the line being edited can be erased.
+			for len(q.readBuf) > q.canonLen {
 				// Erase a character. If IUTF8 is enabled, erase an entire multibyte unicode character.
 				var toErase byte
 				cnt := 0
 				isContinuationByte := true
-				for ; cnt < len(q.readBuf) && isContinuationByte; cnt++ {
+				for ; cnt < len(q.readBuf)-q.canonLen && isContinuationByte; cnt++ {
 					toErase = q.readBuf[len(q.readBuf)-cnt-1]
 					isContinuationByte = l.termios.IEnabled(linux.IUTF8) && (toErase&0xc0) == 0x80
 				}
@@ -747,17 +786,19 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 			continue
 		}
 
-		// Stop if the buffer would be overfilled.
+		// Stop if the buffer would be overfilled. The character stays
+		// unprocessed, still quoted if it was.
 		if len(q.readBuf)+size > maxBytes {
+			q.lnext = quoted
 			break
 		}
 		buf = buf[size:]
 		ret += size
 
-		// If we get EOF, make the buffer available for reading.
-		if l.termios.LEnabled(linux.ICANON) && l.termios.IsEOF(cBytes[0]) {
-			q.readable = true
-			break
+		// If we get EOF, end the line without storing the EOF character.
+		if canon && !literal && l.termios.IsEOF(c) {
+			q.endLineLocked()
+			continue
 		}
 
 		q.readBuf = append(q.readBuf, cBytes...)
@@ -769,96 +810,72 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 		}
 
 		// If we finish a line, make it available for reading.
-		if l.termios.LEnabled(linux.ICANON) && l.termios.IsTerminating(cBytes) {
-			q.readable = true
-			break
+		if canon && !literal && l.termios.IsTerminating(cBytes) {
+			q.endLineLocked()
 		}
 	}
 
 	// In noncanonical mode, everything is readable.
-	if !l.termios.LEnabled(linux.ICANON) && len(q.readBuf) > 0 {
+	if !canon && len(q.readBuf) > 0 {
 		q.readable = true
 	}
 
 	return ret, notifyEcho
 }
 
-// isSignalChar returns whether c generates a signal under the current termios.
+// endLineLocked ends the line being edited in canonical mode. It becomes
+// readable after any complete lines before it.
+//
+// +checklocks:q.mu
+func (q *queue) endLineLocked() {
+	q.lineLens = append(q.lineLens, len(q.readBuf)-q.canonLen)
+	q.canonLen = len(q.readBuf)
+	q.readable = true
+}
+
+// signalForChar returns the signal that the input character c generates
+// under the current termios, if any.
 //
 // +checklocksread:l.termiosMu
-func (l *lineDiscipline) isSignalChar(c byte) bool {
-	if !l.termios.LEnabled(linux.ISIG) || c == 0 {
-		return false
+func (l *lineDiscipline) signalForChar(c byte) (linux.Signal, bool) {
+	if !l.termios.LEnabled(linux.ISIG) {
+		return 0, false
 	}
-	cc := l.termios.ControlCharacters
-	return c == cc[linux.VINTR] || c == cc[linux.VQUIT] || c == cc[linux.VSUSP]
+	switch c {
+	case l.termios.ControlCharacters[linux.VINTR]:
+		return linux.SIGINT, true
+	case l.termios.ControlCharacters[linux.VQUIT]:
+		return linux.SIGQUIT, true
+	case l.termios.ControlCharacters[linux.VSUSP]:
+		return linux.SIGTSTP, true
+	}
+	return 0, false
 }
 
 // receiveSignalChar signals the foreground process group and, unless NOFLSH
-// is set, discards the input that has not been read yet, as
-// n_tty.c:isig() does.
+// is set, discards the input in the read buffer, as n_tty.c:isig() does.
+// Input still in the wait buffer has not been received yet, so it is kept.
 //
 // +checklocksread:l.termiosMu
 // +checklocks:q.mu
 func (l *lineDiscipline) receiveSignalChar(q *queue, sig linux.Signal) {
 	l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(sig))
 	if !l.termios.LEnabled(linux.NOFLSH) {
-		q.readBuf = nil
-		q.readable = false
+		q.clearReadBufLocked()
+		l.inputFlushed.Store(true)
 	}
 }
 
-// signalWaitBufLocked handles signal characters in input the transformer is
-// holding back because an unread line is pending in canonical mode. Linux
-// would have received that input already, so it acts on them now: it signals
-// and, unless NOFLSH is set, discards everything received before the signal
-// character. It returns whether the read buffer was flushed, in which case
-// the caller should push the rest of the wait buffer again.
+// notifyInputFlushed reports TIOCPKT_FLUSHREAD to a packet-mode master if a
+// signal character discarded the input queue, as
+// n_tty.c:n_tty_packet_mode_flush() does.
 //
-// +checklocksread:l.termiosMu
-// +checklocks:q.mu
-func (l *lineDiscipline) signalWaitBufLocked(q *queue) bool {
-	if !l.termios.LEnabled(linux.ICANON) || !q.readable {
-		return false
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.masterWaiter.mu
+func (l *lineDiscipline) notifyInputFlushed() {
+	if l.inputFlushed.Swap(false) {
+		l.notifyPacketStatus(linux.TIOCPKT_FLUSHREAD)
 	}
-	for i := 0; i < len(q.waitBuf); i++ {
-		for k := 0; k < len(q.waitBuf[i]); k++ {
-			c := q.waitBuf[i][k]
-			if !l.isSignalChar(c) {
-				continue
-			}
-			var sig linux.Signal
-			switch c {
-			case l.termios.ControlCharacters[linux.VINTR]:
-				sig = linux.SIGINT
-			case l.termios.ControlCharacters[linux.VQUIT]:
-				sig = linux.SIGQUIT
-			default:
-				sig = linux.SIGTSTP
-			}
-			l.receiveSignalChar(q, sig)
-			if !l.termios.LEnabled(linux.NOFLSH) {
-				// Drop everything up to and including c.
-				var dropped uint64
-				for j := 0; j < i; j++ {
-					dropped += uint64(len(q.waitBuf[j]))
-				}
-				dropped += uint64(k + 1)
-				q.waitBuf[i] = q.waitBuf[i][k+1:]
-				q.waitBuf = q.waitBuf[i:]
-				q.waitBufLen -= dropped
-				return true
-			}
-			// NOFLSH: consume only c.
-			rest := make([]byte, 0, len(q.waitBuf[i])-1)
-			rest = append(rest, q.waitBuf[i][:k]...)
-			rest = append(rest, q.waitBuf[i][k+1:]...)
-			q.waitBuf[i] = rest
-			q.waitBufLen--
-			k--
-		}
-	}
-	return false
 }
 
 // shouldDiscard returns whether c should be discarded. In canonical mode, if
