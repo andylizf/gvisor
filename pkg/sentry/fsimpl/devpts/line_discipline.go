@@ -349,31 +349,22 @@ func (l *lineDiscipline) inputQueueRead(ctx context.Context, dst usermem.IOSeque
 	l.termiosMu.RLock()
 	// Replica never reads in packet mode.
 	n, pushed, notifyEcho, err := l.inQueue.read(ctx, dst, l, false /* packet */)
-	isCanon := l.termios.LEnabled(linux.ICANON)
 	l.termiosMu.RUnlock()
 	l.notifyInputFlushed()
-	if err != nil {
+	if n == 0 && err != nil {
 		return 0, err
 	}
-	if n > 0 {
-		if notifyEcho {
-			l.masterWaiter.Notify(waiter.ReadableEvents | waiter.WritableEvents)
-		} else {
-			l.masterWaiter.Notify(waiter.WritableEvents)
-		}
-		if pushed {
-			l.replicaWaiter.Notify(waiter.ReadableEvents)
-		}
-		return n, nil
-	}
+	// The read consumed input (with n == 0, a line ended by EOF), or it
+	// was a read of zero bytes. err may report a fault after n bytes.
 	if notifyEcho {
-		l.masterWaiter.Notify(waiter.ReadableEvents)
+		l.masterWaiter.Notify(waiter.ReadableEvents | waiter.WritableEvents)
+	} else {
+		l.masterWaiter.Notify(waiter.WritableEvents)
 	}
-	if !pushed && isCanon {
-		return 0, nil // EOF
+	if pushed {
+		l.replicaWaiter.Notify(waiter.ReadableEvents)
 	}
-
-	return 0, linuxerr.ErrWouldBlock
+	return n, err
 }
 
 // +checklocksexclude:l.termiosMu
@@ -623,21 +614,10 @@ type inputQueueTransformer struct{}
 // +checklocksexclude:l.outQueue.mu
 func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte) (int, bool) {
 	canon := l.termios.LEnabled(linux.ICANON)
-	maxBytes := nonCanonMaxBytes
-	if canon {
-		maxBytes = canonMaxBytes
-	}
 
 	var ret int
 	var notifyEcho bool
-	for len(buf) > 0 && len(q.readBuf) < canonMaxBytes {
-		// Once the read buffer is full, leave the rest unprocessed unless a
-		// canonical line is being edited and no complete line is pending.
-		// This is the receive window of n_tty.c:n_tty_receive_buf_common().
-		if len(q.readBuf) >= nonCanonMaxBytes && (!canon || len(q.lineLens) > 0) {
-			break
-		}
-
+	for len(buf) > 0 && len(q.readBuf) < l.receiveLimit(q) {
 		size := l.peek(buf)
 		cBytes := append([]byte{}, buf[:size]...)
 		c := cBytes[0]
@@ -686,7 +666,7 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 			}
 			q.lnext = true
 			if l.termios.LEnabled(linux.ECHO) && l.termios.LEnabled(linux.ECHOCTL) {
-				l.outQueue.writeBytes([]byte{'^', '\b'}, l)
+				l.outQueue.writeEcho([]byte{'^', '\b'}, l)
 				notifyEcho = true
 			}
 			buf = buf[size:]
@@ -761,7 +741,7 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 							// of bytes, presumably because some older terminals don't erase
 							// characters with \b, so we need to "erase" the old character
 							// by writing a space over it.
-							l.outQueue.writeBytes([]byte{'\b', ' ', '\b'}, l)
+							l.outQueue.writeEcho([]byte{'\b', ' ', '\b'}, l)
 						}
 					}
 				}
@@ -778,25 +758,33 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 			continue
 		}
 
+		// A quoted character never ends a line.
+		terminates := canon && !literal && l.termios.IsTerminating(cBytes)
+
 		// In canonical mode, we discard non-terminating characters
 		// after the first 4095.
-		if l.shouldDiscard(q, cBytes) {
+		if l.shouldDiscard(q, size, terminates) {
 			buf = buf[size:]
 			ret += size
 			continue
 		}
 
-		// Stop if the buffer would be overfilled. The character stays
-		// unprocessed, still quoted if it was.
-		if len(q.readBuf)+size > maxBytes {
+		// Stop if the character does not fit in the receive window. It
+		// stays unprocessed, still quoted if it was, until a read makes
+		// room.
+		if len(q.readBuf)+size > l.receiveLimit(q) {
 			q.lnext = quoted
 			break
 		}
 		buf = buf[size:]
 		ret += size
 
-		// If we get EOF, end the line without storing the EOF character.
-		if canon && !literal && l.termios.IsEOF(c) {
+		// The EOF character ends the line. As in
+		// n_tty.c:n_tty_receive_char_canon(), a NUL takes its place in the
+		// read buffer, so it uses a slot of the receive window; read does
+		// not return it.
+		if terminates && l.termios.IsEOF(c) {
+			q.readBuf = append(q.readBuf, eofMarker)
 			q.endLineLocked()
 			continue
 		}
@@ -805,12 +793,12 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 
 		// Anything written to the readBuf will have to be echoed.
 		if l.termios.LEnabled(linux.ECHO) {
-			l.outQueue.writeBytes(cBytes, l)
+			l.outQueue.writeEcho(cBytes, l)
 			notifyEcho = true
 		}
 
 		// If we finish a line, make it available for reading.
-		if canon && !literal && l.termios.IsTerminating(cBytes) {
+		if terminates {
 			q.endLineLocked()
 		}
 	}
@@ -878,14 +866,32 @@ func (l *lineDiscipline) notifyInputFlushed() {
 	}
 }
 
-// shouldDiscard returns whether c should be discarded. In canonical mode, if
-// too many bytes are enqueued, we keep reading input and discarding it until
-// we find a terminating character. Signal/echo processing still occurs.
+// receiveLimit returns how many bytes the read buffer may hold, as
+// n_tty.c:n_tty_receive_buf_common() computes it: one slot stays free, except
+// that in canonical mode, while no complete line is pending, the line being
+// edited may take it for its terminator. Input that does not fit stays
+// unprocessed in the wait buffer.
 //
 // +checklocksread:l.termiosMu
 // +checklocks:q.mu
-func (l *lineDiscipline) shouldDiscard(q *queue, cBytes []byte) bool {
-	return l.termios.LEnabled(linux.ICANON) && len(q.readBuf)+len(cBytes) >= canonMaxBytes && !l.termios.IsTerminating(cBytes)
+func (l *lineDiscipline) receiveLimit(q *queue) int {
+	if l.termios.LEnabled(linux.ICANON) && len(q.lineLens) == 0 {
+		return canonMaxBytes
+	}
+	return nonCanonMaxBytes
+}
+
+// shouldDiscard returns whether a character of size bytes should be
+// discarded. In canonical mode, once the line being edited fills the read
+// buffer and no complete line is pending, we keep reading input and
+// discarding it until we find a character that terminates the line. Whether
+// a character terminates the line is decided by the caller, since a quoted
+// character never does. Signal/echo processing still occurs.
+//
+// +checklocksread:l.termiosMu
+// +checklocks:q.mu
+func (l *lineDiscipline) shouldDiscard(q *queue, size int, terminates bool) bool {
+	return l.termios.LEnabled(linux.ICANON) && len(q.lineLens) == 0 && len(q.readBuf)+size >= canonMaxBytes && !terminates
 }
 
 // peek returns the size in bytes of the next character to process. As long as

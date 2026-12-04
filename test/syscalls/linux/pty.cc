@@ -34,6 +34,7 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <csignal>
 #include <cstdint>
 #include <ctime>
@@ -1509,6 +1510,185 @@ TEST_F(PtyTest, CanonLiteralNextQuotesSignalCharBehindUnreadLine) {
   ExpectFinished(replica_);
 }
 
+// A quoted newline does not end a line, so at the line limit it is discarded
+// like any other character, and the newline after it still ends the line
+// (n_tty_receive_buf_common() overwrites the last slot until the line ends).
+TEST_F(PtyTest, CanonQuotedNewlineAtLineLimitIsDiscarded) {
+  std::string input(kMaxLineSize - 1, 'a');
+  ASSERT_THAT(WriteFd(master_.get(), input.data(), input.size()),
+              SyscallSucceedsWithValue(input.size()));
+  constexpr char kLnext = ControlCharacter('V');
+  ASSERT_THAT(WriteFd(master_.get(), &kLnext, 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(WriteFd(master_.get(), "\n", 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(WriteFd(master_.get(), "\n", 1), SyscallSucceedsWithValue(1));
+
+  std::string buf(kMaxLineSize, '\0');
+  ExpectReadable(replica_, kMaxLineSize, buf.data());
+  EXPECT_EQ(buf, input + "\n");
+  ExpectFinished(replica_);
+}
+
+// Behind an unread line, a multibyte character that does not fit in what is
+// left of the receive window waits for a read instead of being discarded as
+// part of an overlong line.
+TEST_F(PtyTest, CanonMultibyteCharBehindLineWaitsForRead) {
+  struct kernel_termios t = {};
+  ASSERT_THAT(ioctl(replica_.get(), TCGETS, &t), SyscallSucceeds());
+  t.c_iflag |= IUTF8;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+
+  constexpr int kLineLen = kMaxLineSize - 2;
+  std::string line(kLineLen - 1, 'x');
+  line += '\n';
+  ASSERT_THAT(WriteFd(master_.get(), line.data(), kLineLen),
+              SyscallSucceedsWithValue(kLineLen));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), kLineLen));
+
+  constexpr char kEuroLine[] = "\xe2\x82\xac\n";
+  constexpr int kEuroLineLen = sizeof(kEuroLine) - 1;
+  ASSERT_THAT(WriteFd(master_.get(), kEuroLine, kEuroLineLen),
+              SyscallSucceedsWithValue(kEuroLineLen));
+  absl::SleepFor(absl::Milliseconds(500));
+  int n = 0;
+  ASSERT_THAT(ioctl(replica_.get(), FIONREAD, &n), SyscallSucceeds());
+  EXPECT_EQ(n, kLineLen);
+
+  std::string buf(kLineLen, '\0');
+  ExpectReadable(replica_, kLineLen, buf.data());
+  EXPECT_EQ(buf, line);
+  char euro[kEuroLineLen] = {};
+  ExpectReadable(replica_, kEuroLineLen, euro);
+  EXPECT_EQ(std::string(euro, kEuroLineLen), kEuroLine);
+  ExpectFinished(replica_);
+}
+
+// A read that faults after copying part of a line consumes only what it
+// copied, so later reads still end at line boundaries.
+TEST_F(PtyTest, CanonPartialFaultKeepsLineBoundaries) {
+  constexpr char kInput[] = "AB\nCD\nZ";
+  ASSERT_THAT(WriteFd(master_.get(), kInput, sizeof(kInput) - 1),
+              SyscallSucceedsWithValue(sizeof(kInput) - 1));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 6));
+
+  void* addr = mmap(nullptr, 2 * kPageSize, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(addr, MAP_FAILED);
+  Cleanup unmap(
+      [&] { EXPECT_THAT(munmap(addr, 2 * kPageSize), SyscallSucceeds()); });
+  char* page = reinterpret_cast<char*>(addr);
+  ASSERT_THAT(mprotect(page + kPageSize, kPageSize, PROT_NONE),
+              SyscallSucceeds());
+  // Only the first byte of the 3-byte buffer is writable. Use a single read:
+  // ReadFd would retry the rest of the buffer.
+  char* bad_buffer = page + kPageSize - 1;
+  ssize_t ret = RetryEINTR(read)(replica_.get(), bad_buffer, 3);
+  if (ret < 0) {
+    EXPECT_EQ(errno, EFAULT);
+  } else {
+    EXPECT_EQ(ret, 1);
+    EXPECT_EQ(bad_buffer[0], 'A');
+  }
+
+  // Each later read returns the rest of a line, until "CD\n". Linux drops
+  // the rest of the line the faulting read took ("B\n"); gVisor returns it.
+  char buf[8];
+  std::string got;
+  for (int i = 0; i < 3 && got != "CD\n"; i++) {
+    ssize_t n = RetryEINTR(read)(replica_.get(), buf, sizeof(buf));
+    ASSERT_THAT(n, SyscallSucceeds());
+    got = std::string(buf, n);
+    ASSERT_FALSE(got.empty());
+    EXPECT_EQ(got.back(), '\n') << got;
+  }
+  EXPECT_EQ(got, "CD\n");
+  // "Z" is still an unterminated line.
+  ExpectFinished(replica_);
+  ASSERT_THAT(WriteFd(master_.get(), "\n", 1), SyscallSucceedsWithValue(1));
+  ExpectReadable(replica_, 2, buf);
+  EXPECT_EQ(std::string(buf, 2), "Z\n");
+  ExpectFinished(replica_);
+}
+
+// Echo of input that leaves the line unchanged stays bounded while the master
+// does not read it, even when the input queue never fills.
+TEST_F(PtyTest, CanonEchoBoundedWhileMasterDoesNotRead) {
+  // This makes too many syscalls for save/restore.
+  const DisableSave ds;
+  ASSERT_THAT(WriteFd(master_.get(), "a\n", 2), SyscallSucceedsWithValue(2));
+
+  // Each "a" and VERASE pair echoes 4 bytes ("a" and "\b \b").
+  constexpr int kPairs = 96 * 1024;
+  std::string chunk;
+  for (int i = 0; i < 2049; i++) {
+    chunk += "a\x7f";
+  }
+  // Linux may stop accepting input once the master's buffer is full of echo;
+  // stop writing if a write cannot proceed within a second.
+  for (int written = 0; written < 2 * kPairs;) {
+    // Start where the last write left off within a pair.
+    ssize_t n =
+        WriteFd(master_.get(), chunk.data() + written % 2,
+                std::min<size_t>(chunk.size() - 2, 2 * kPairs - written));
+    if (n < 0) {
+      ASSERT_EQ(errno, EAGAIN);
+      struct pollfd pfd = {master_.get(), POLLOUT, 0};
+      int ret = RetryEINTR(poll)(&pfd, 1, 1000);
+      ASSERT_THAT(ret, SyscallSucceeds());
+      if (ret == 0) {
+        break;
+      }
+      continue;
+    }
+    written += n;
+  }
+
+  // Linux keeps at most its pty buffer plus a 4 KiB echo buffer, far less
+  // than the 4 * kPairs bytes of echo all the pairs produce.
+  size_t echoed = 0;
+  char buf[4096];
+  for (;;) {
+    auto n = PollAndReadFd(master_.get(), buf, sizeof(buf), kTimeoutShort);
+    if (!n.ok()) {
+      break;
+    }
+    echoed += n.ValueOrDie();
+  }
+  EXPECT_LT(echoed, 2 * kPairs);
+
+  ExpectReadable(replica_, 2, buf);
+  EXPECT_EQ(std::string(buf, 2), "a\n");
+  ExpectFinished(replica_);
+}
+
+// Each EOF takes a slot of the receive window although read does not return
+// it, so empty lines that are never read fill the window and the master's
+// writes stop being accepted.
+TEST_F(PtyTest, CanonUnreadEOFLinesFillReceiveWindow) {
+  // This makes too many syscalls for save/restore.
+  const DisableSave ds;
+  constexpr int kMaxInput = 256 * 1024;
+  const std::string eofs(4096, ControlCharacter('D'));
+  int written = 0;
+  while (written < kMaxInput) {
+    ssize_t n = WriteFd(master_.get(), eofs.data(), eofs.size());
+    if (n < 0) {
+      ASSERT_EQ(errno, EAGAIN);
+      break;
+    }
+    written += n;
+  }
+  EXPECT_LT(written, kMaxInput);
+
+  int n = -1;
+  ASSERT_THAT(ioctl(replica_.get(), FIONREAD, &n), SyscallSucceeds());
+  EXPECT_EQ(n, 0);
+  // Each EOF still ends an empty line.
+  char c;
+  for (int i = 0; i < 3; i++) {
+    EXPECT_THAT(ReadFd(replica_.get(), &c, 1), SyscallSucceedsWithValue(0));
+  }
+}
+
 // Tests that data written in canonical mode can be read immediately once
 // switched to noncanonical mode.
 TEST_F(PtyTest, SwitchCanonToNoncanon) {
@@ -2389,6 +2569,41 @@ TEST_F(JobControlTest, InterruptBehindLineWithRoomFlushesIt) {
   int n = -1;
   ASSERT_THAT(ioctl(replica_.get(), FIONREAD, &n), SyscallSucceeds());
   EXPECT_EQ(n, 0);
+  ExpectFinished(replica_);
+}
+
+// Behind an unread line, ^C after a multibyte character that does not fit in
+// what is left of the receive window waits with it for a read.
+TEST_F(JobControlTest, InterruptBehindMultibyteCharWaitsForRead) {
+  ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  Cleanup release_tty([&] { ReleaseControllingTTY(replica_); });
+  CatchSIGINT();
+  struct kernel_termios t = {};
+  ASSERT_THAT(ioctl(replica_.get(), TCGETS, &t), SyscallSucceeds());
+  t.c_iflag |= IUTF8;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+
+  constexpr int kLineLen = kMaxLineSize - 2;
+  std::string line(kLineLen - 1, 'x');
+  line += '\n';
+  ASSERT_THAT(WriteFd(master_.get(), line.data(), kLineLen),
+              SyscallSucceedsWithValue(kLineLen));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), kLineLen));
+
+  constexpr char kInput[] = "\xe2\x82\xac\x03";
+  ASSERT_THAT(WriteFd(master_.get(), kInput, sizeof(kInput) - 1),
+              SyscallSucceedsWithValue(sizeof(kInput) - 1));
+  absl::SleepFor(absl::Milliseconds(500));
+  EXPECT_EQ(received2, 0);
+  int n = 0;
+  ASSERT_THAT(ioctl(replica_.get(), FIONREAD, &n), SyscallSucceeds());
+  EXPECT_EQ(n, kLineLen);
+
+  // Reading the line makes room, and the ^C is received.
+  std::string buf(kLineLen, '\0');
+  ExpectReadable(replica_, kLineLen, buf.data());
+  EXPECT_EQ(buf, line);
+  WaitForSIGINT();
   ExpectFinished(replica_);
 }
 
