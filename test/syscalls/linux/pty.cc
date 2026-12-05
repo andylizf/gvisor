@@ -1622,36 +1622,49 @@ TEST_F(PtyTest, CanonEchoBoundedWhileMasterDoesNotRead) {
   for (int i = 0; i < 2049; i++) {
     chunk += "a\x7f";
   }
-  // Linux may stop accepting input once the master's buffer is full of echo;
-  // stop writing if a write cannot proceed within a second.
-  for (int written = 0; written < 2 * kPairs;) {
+  // Linux does not wake a POLLOUT waiter on the master when its input has been
+  // processed, so a write that returns EAGAIN is retried after a short poll
+  // rather than one that lasts until the master is writable. Writing stops at
+  // the deadline whether or not all pairs were sent.
+  absl::Time deadline = absl::Now() + kTimeout;
+  int written = 0;
+  while (written < 2 * kPairs) {
     // Start where the last write left off within a pair.
-    ssize_t n =
-        WriteFd(master_.get(), chunk.data() + written % 2,
-                std::min<size_t>(chunk.size() - 2, 2 * kPairs - written));
-    if (n < 0) {
-      ASSERT_EQ(errno, EAGAIN);
-      struct pollfd pfd = {master_.get(), POLLOUT, 0};
-      int ret = RetryEINTR(poll)(&pfd, 1, 1000);
-      ASSERT_THAT(ret, SyscallSucceeds());
-      if (ret == 0) {
-        break;
-      }
+    ssize_t n = RetryEINTR(write)(
+        master_.get(), chunk.data() + written % 2,
+        std::min<size_t>(chunk.size() - 2, 2 * kPairs - written));
+    if (n > 0) {
+      written += n;
       continue;
     }
-    written += n;
+    ASSERT_THAT(n, SyscallFailsWithErrno(EAGAIN));
+    int64_t remaining = absl::ToInt64Milliseconds(deadline - absl::Now());
+    if (remaining <= 0) {
+      break;
+    }
+    struct pollfd pfd = {master_.get(), POLLOUT, 0};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, std::min<int64_t>(remaining, 10)),
+                SyscallSucceeds());
   }
 
   // Linux keeps at most its pty buffer plus a 4 KiB echo buffer, far less
   // than the 4 * kPairs bytes of echo all the pairs produce.
   size_t echoed = 0;
   char buf[4096];
+  deadline = absl::Now() + kTimeoutShort;
   for (;;) {
-    auto n = PollAndReadFd(master_.get(), buf, sizeof(buf), kTimeoutShort);
-    if (!n.ok()) {
+    ssize_t n = RetryEINTR(read)(master_.get(), buf, sizeof(buf));
+    if (n > 0) {
+      echoed += n;
+      continue;
+    }
+    ASSERT_THAT(n, SyscallFailsWithErrno(EAGAIN));
+    int64_t remaining = absl::ToInt64Milliseconds(deadline - absl::Now());
+    if (remaining <= 0) {
       break;
     }
-    echoed += n.ValueOrDie();
+    struct pollfd pfd = {master_.get(), POLLIN, 0};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, remaining), SyscallSucceeds());
   }
   EXPECT_LT(echoed, 2 * kPairs);
 
